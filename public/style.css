@@ -415,6 +415,7 @@ dialog .row { justify-content: flex-end; margin-top: .4rem; }
   body.printing-receipt .receipt-sign > div { min-width: 190px; }
   body.printing-receipt #dlg form > .err, body.printing-receipt #dlg form > .row { display: none !important; }
   body.printing-receipt .receipt table { font-size: 10pt; }
+  body.printing-receipt .receipt-quantity { text-align: center !important; padding-left: .5rem; padding-right: .5rem; }
   body.printing-receipt .receipt-before, body.printing-receipt .receipt-after,
   body.printing-receipt .receipt-qty-sign { display: none !important; }
   body.printing-receipt .receipt table, body.printing-receipt .receipt thead,
