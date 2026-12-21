@@ -1,3 +1,6 @@
+import { renderOverview, type Overview } from './dashboard.js';
+import { icon } from './icons.js';
+
 type Role = 'admin' | 'staff' | 'viewer';
 interface User { id: number; username: string; full_name: string; role: Role; active?: number }
 interface Loc { id: number; name: string }
@@ -13,7 +16,7 @@ interface MoveRow {
   key: string; created_at: string; transaction_no: string; type: string; line_count: number; units: number;
   reference: string; technician: string; repair_job_no: string | null; user: string | null;
 }
-interface PartRow { id: number; model: string | null; part_code: string; description: string | null; total_quantity: number; total_min_stock: number }
+interface PartRow { id: number; model: string | null; part_code: string; description: string | null; total_quantity: number; debt_units: number; total_min_stock: number }
 interface RepairJob { id: number; job_no: string; appliance_model: string; serial_no: string; technician: string; status: 'OPEN' | 'COMPLETED'; opened_at: string; closed_at: string | null; repair_outcome: string; part_lines: number; qty_issued: number }
 interface Summary { lines: number; units: number; debt_lines: number; debt_units: number }
 interface ImportResult {
@@ -53,7 +56,9 @@ let importFile: File | null = null;
 async function api<T = any>(url: string, opts: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {};
   if (opts.body && !(opts.body instanceof FormData)) headers['Content-Type'] = 'application/json';
-  const res = await fetch('/api' + url, { ...opts, headers });
+  const res = await fetch('/api' + url, { ...opts, headers }).catch(() => {
+    throw new Error('Cannot reach the inventory server. Check that it is running, then try again.');
+  });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     if (res.status === 401 && url !== '/login') showLogin();
@@ -131,8 +136,22 @@ const lineName = (r: StockRow) => `${r.part_code}${r.model ? ' · ' + r.model : 
 
 /* ---------- login / app shell ---------- */
 
+document.querySelectorAll<HTMLElement>('[data-icon]').forEach(el => {
+  el.insertAdjacentHTML('afterbegin', icon(el.dataset.icon!));
+});
+
 function showLogin() {
   $('appView').hidden = true;
+  $<HTMLDialogElement>('dlg').close();
+  $<HTMLDialogElement>('helpDialog').close();
+  countDraft.clear();
+  selectedRestockLines.clear();
+  $('countReview').hidden = true;
+  $('countWorksheet').hidden = $('countControls').hidden = false;
+  $('transactionDraftsBody').replaceChildren();
+  $<HTMLDetailsElement>('draftDrawer').open = false;
+  updateCountProgress();
+  chooseFile(null);
   $('loginView').hidden = false;
 }
 
@@ -141,7 +160,10 @@ async function showApp(user: User) {
   $('loginView').hidden = true;
   $('appView').hidden = false;
   closeSidebar();
-  $('whoName').textContent = `${user.full_name || user.username} (${user.role})`;
+  const name = user.full_name || user.username;
+  $('whoName').textContent = name;
+  $('whoRole').textContent = user.role === 'admin' ? 'Admin' : user.role;
+  $('avatar').textContent = name.split(/\s+/).slice(0,2).map(word => word[0]).join('').toUpperCase();
   $('tabUsers').hidden = user.role !== 'admin';
   $('tabBackups').hidden = user.role !== 'admin';
   $('helpBackupCard').hidden = user.role !== 'admin';
@@ -149,10 +171,7 @@ async function showApp(user: User) {
   document.querySelectorAll<HTMLElement>('.edit-only').forEach((e) => (e.hidden = !canEdit()));
   document.querySelectorAll<HTMLElement>('.admin-only').forEach((e) => (e.hidden = user.role !== 'admin'));
   await loadLocations();
-  $('usageLocation').innerHTML = `<option value="0">All locations</option>` + locations.map((location) => `<option value="${location.id}">${esc(location.name)}</option>`).join('');
-  $('countLocation').innerHTML = `<option value="0">All locations</option>` + locations.map((location) => `<option value="${location.id}">${esc(location.name)}</option>`).join('');
-  await Promise.all([loadSummary(), loadStock(1)]);
-  switchTab('parts');
+  switchTab('dashboard');
 }
 
 $('loginForm').addEventListener('submit', async (e) => {
@@ -218,11 +237,13 @@ for (const id of ['dlg', 'helpDialog']) {
     if (event.target !== dialog) return;
     const bounds = dialog.getBoundingClientRect();
     const clickOutside = event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom;
-    if (clickOutside) dialog.close();
+    if (clickOutside && dialog.dataset.busy !== 'true' && !dialog.querySelector('#txBasket')) dialog.close();
   });
 }
 
 function switchTab(tab: string) {
+  window.scrollTo(0,0);
+  if (tab === 'dashboard') void loadDashboard();
   document.querySelectorAll<HTMLElement>('#tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
   document.querySelectorAll<HTMLElement>('.page').forEach((p) => (p.hidden = p.id !== `tab-${tab}`));
   if (tab === 'stock') void Promise.all([loadSummary(), loadStock()]);
@@ -230,10 +251,11 @@ function switchTab(tab: string) {
   if (tab === 'backups') void loadBackups();
   if (tab === 'movements') { void loadMovements(); if (canEdit()) void loadTransactionDrafts(); }
   if (tab === 'repairs') void loadRepairs();
-  if (tab === 'parts') void loadParts();
+  if (tab === 'parts') void Promise.all([loadSummary(),loadParts()]);
   if (tab === 'reports') {
     document.querySelectorAll<HTMLButtonElement>('[data-report-view]').forEach((b) => b.classList.toggle('on', b.dataset.reportView === activeReportView));
     document.querySelectorAll<HTMLElement>('.report-view').forEach((view) => { view.hidden = view.id !== `report-${activeReportView}`; });
+    if (activeReportView === 'orders') void loadRestockOrders();
     if (activeReportView === 'overview') void loadReportOverview();
     if (activeReportView === 'usage') void loadUsageReport();
     if (activeReportView === 'restock') void loadRestockPriorities();
@@ -243,6 +265,92 @@ function switchTab(tab: string) {
   if (tab === 'users') void loadUsers();
 }
 
+/* ---------- dashboard ---------- */
+
+let dashboardRequest = 0;
+async function loadDashboard() {
+  const request = ++dashboardRequest;
+  const refresh = $<HTMLButtonElement>('refreshDashboard');
+  refresh.disabled = true;
+  $('dashboardError').hidden = true;
+  try {
+    const [overview, recent] = await Promise.all([
+      api<Overview>('/dashboard'),
+      api<{rows:(MoveRow & {part_codes:string})[]}>('/transactions?limit=6')
+    ]);
+    if (request !== dashboardRequest) return;
+    renderOverview(overview);
+    $('recentRows').innerHTML = recent.rows.map(row => {
+      const kind = row.type === 'IN' ? 'received' : row.type === 'OUT' ? 'issued' : 'other';
+      const time = new Date(row.created_at.replace(' ','T')).toLocaleString('en-US',
+        {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
+      return `<tr>
+        <td><button class="plain receipt-link" data-key="${esc(row.key)}">${esc(row.transaction_no)}</button></td>
+        <td><span class="movement-tag ${kind}">${kind === 'other' ? '' : icon(row.type.toLowerCase())}${esc(TYPE_LABEL[row.type] ?? row.type)}</span></td>
+        <td><span class="recent-codes" title="${esc(row.part_codes)}">${esc(row.part_codes || '—')}</span></td>
+        <td class="num">${num(row.units)}</td><td>${esc(row.user || '—')}</td><td>${esc(time)}</td></tr>`;
+    }).join('') || '<tr><td colspan="6" class="empty">No transactions yet.</td></tr>';
+  } catch (err) {
+    if (request !== dashboardRequest) return;
+    $('dashboardError').hidden = false;
+    $('dashboardError').textContent = 'Dashboard could not refresh. ' + (err as Error).message;
+  } finally {
+    if (request === dashboardRequest) refresh.disabled = false;
+  }
+}
+
+function findParts(term: string) {
+  $<HTMLInputElement>('partsSearch').value = term;
+  partsPage = 1;
+  switchTab('parts');
+}
+
+$('quickSearch').addEventListener('submit', event => {
+  event.preventDefault();
+  const field = $<HTMLInputElement>('quickTerm');
+  findParts(field.value.trim());
+  field.value = '';
+  field.blur();
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || $('appView').hidden ||
+      document.querySelector('dialog[open]') || (event.target as HTMLElement).closest('input,select,textarea,[contenteditable]')) return;
+  event.preventDefault();
+  $('quickTerm').focus();
+});
+
+$('refreshDashboard').onclick = () => void loadDashboard();
+$('dashIn').onclick = () => void openTransaction('IN');
+$('dashOut').onclick = () => void openTransaction('OUT');
+$('tab-dashboard').addEventListener('click', event => {
+  const button = (event.target as HTMLElement).closest('button');
+  if (!button) return;
+  if (button.dataset.key) return void showReceipt(button.dataset.key);
+  const go = button.dataset.go;
+  if (!go) return;
+  if (go === 'parts') return findParts('');
+  if (go === 'orders') {
+    activeReportView = 'orders';
+    $<HTMLSelectElement>('orderScope').value = 'pending';
+    return switchTab('reports');
+  }
+  if (go === 'repairs') {
+    $<HTMLInputElement>('repairsSearch').value = '';
+    $<HTMLSelectElement>('repairsStatus').value = 'OPEN';
+    return switchTab('repairs');
+  }
+  if (go === 'movements') {
+    resetHistory();
+    movePage = 1;
+    return switchTab(go);
+  }
+  $<HTMLInputElement>('search').value = '';
+  $<HTMLSelectElement>('locFilter').value = '0';
+  $<HTMLSelectElement>('statusFilter').value = go === 'stock' ? '' : go;
+  stockPage = 1;
+  switchTab('stock');
+});
+
 /* ---------- stock tab ---------- */
 
 async function loadLocations() {
@@ -251,6 +359,13 @@ async function loadLocations() {
   const current = sel.value;
   sel.innerHTML = `<option value="0">All locations</option>` + locations.map((l) => `<option value="${l.id}">${esc(l.name)}</option>`).join('');
   sel.value = current || '0';
+  for (const id of ['countLocation','usageLocation']) {
+    const filter = $<HTMLSelectElement>(id);
+    const value = filter.value || '0';
+    filter.innerHTML = sel.innerHTML;
+    filter.value = value;
+    if (!filter.value) filter.value = '0';
+  }
 }
 
 let expandedPartToken = 0;
@@ -260,19 +375,20 @@ async function loadParts(page: number = partsPage) {
   const token = ++partsLoadToken;
   expandedPartToken++;
   const q = encodeURIComponent($<HTMLInputElement>('partsSearch').value.trim());
-  const data = await api<{ rows: PartRow[]; total: number }>(`/parts?search=${q}&limit=${PARTS_PAGE_SIZE}&offset=${(page - 1) * PARTS_PAGE_SIZE}`);
+  const data = await api<{ rows: PartRow[]; total: number }>(`/parts?search=${q}&sort=${$<HTMLSelectElement>("partsSort").value}&limit=${PARTS_PAGE_SIZE}&offset=${(page - 1) * PARTS_PAGE_SIZE}`);
   if (token !== partsLoadToken) return;
   const pages = Math.max(1, Math.ceil(data.total / PARTS_PAGE_SIZE));
   if (page > pages) return loadParts(pages);
   renderPager($('partsPager'), page, data.total, (nextPage) => void loadParts(nextPage), PARTS_PAGE_SIZE);
   const values = (value: string | null) => value ? value.split('\u001f').filter(Boolean) : [];
   $('partsBody').innerHTML = data.rows.map((r) => {
-    const debt = r.total_quantity < 0;
+    const debt = r.debt_units > 0;
     const low = !debt && r.total_min_stock > 0 && r.total_quantity <= r.total_min_stock;
     const qty = `${num(r.total_quantity)}${low ? ` (min ${num(r.total_min_stock)})` : ''}`;
-    return `<tr class="part-row ${debt ? 'debt' : low ? 'low' : ''}"><td><button class="small ghost expand-part" data-part-id="${r.id}" aria-expanded="false" aria-label="Show locations for ${esc(r.part_code)}">＋</button></td><td class="code">${esc(r.part_code)}</td><td><div class="part-model-list">${values(r.model).map((model) => `<span class="part-model-tag">${esc(model)}</span>`).join('') || '<span class="hint">No model</span>'}</div></td><td><div class="part-description-list">${values(r.description).map((description) => `<span>${esc(description)}</span>`).join('') || '<span class="hint">No description</span>'}</div></td><td class="num">${qty}</td></tr>`;
-  }).join('') || '<tr><td colspan="5" class="empty">No matching parts.</td></tr>';
+    return `<tr class="part-row ${debt ? 'debt' : low ? 'low' : ''}"><td><button class="small ghost expand-part" data-part-id="${r.id}" aria-expanded="false" aria-label="Show locations for ${esc(r.part_code)}">＋</button></td><td class="code">${esc(r.part_code)}</td><td><div class="part-model-list">${values(r.model).map((model) => `<span class="part-model-tag">${esc(model)}</span>`).join('') || '<span class="hint">No model</span>'}</div></td><td><div class="part-description-list">${values(r.description).map((description) => `<span>${esc(description)}</span>`).join('') || '<span class="hint">No description</span>'}</div></td><td class="num">${qty}</td><td class="num">${r.debt_units ? `<span class="debt-badge">${num(r.debt_units)}</span>` : "—"}</td></tr>`;
+  }).join('') || '<tr><td colspan="6" class="empty">No matching parts.</td></tr>';
 }
+$('partsSort').onchange = () => void loadParts(1);
 let partsTimer: number | undefined;
 $('partsSearch').addEventListener('input', () => { clearTimeout(partsTimer); partsTimer = window.setTimeout(() => void loadParts(1), 250); });
 $('partsBody').addEventListener('click', async (event) => {
@@ -288,10 +404,29 @@ $('partsBody').addEventListener('click', async (event) => {
   button.textContent = '…';
   button.setAttribute('aria-expanded','true');
   try {
-    const locationsByPart = await api<{ location: string | null; model: string; description: string; quantity: number; lines: number }[]>(`/parts/${button.dataset.partId}/locations`);
+    const lines = await api<StockRow[]>(`/parts/${button.dataset.partId}/lines`);
     if (token !== expandedPartToken || !row.isConnected) return;
-    const detail = document.createElement('tr'); detail.className = 'part-locations';
-    detail.innerHTML = `<td colspan="5"><div class="location-breakdown"><strong>Part code breakdown by location and model</strong><table><thead><tr><th>Location</th><th>Model</th><th>Description</th><th class="num">Quantity</th><th class="num">Stock entries</th></tr></thead><tbody>${locationsByPart.map((l) => `<tr><td>${esc(l.location ?? 'No location')}</td><td><span class="part-model-tag">${esc(l.model || 'No model')}</span></td><td>${esc(l.description || 'No description')}</td><td class="num">${num(l.quantity)}</td><td class="num">${num(l.lines)}</td></tr>`).join('')}</tbody></table></div></td>`;
+    const detail = document.createElement('tr');
+    detail.className = 'part-locations';
+    detail.innerHTML = `<td colspan="6"><div class="location-breakdown">
+      <strong>Stock by location</strong>
+      ${lines.map((line,i) => `<div class="part-line">
+        <div><b>${esc(line.location || 'No location')}</b><small>${esc([line.model,line.description].filter(Boolean).join(' · '))}</small></div>
+        ${balanceTag(line)}
+        <div class="page-actions">
+          ${canEdit() ? `<button class="ghost small" data-line="${i}" data-action="IN">Stock In</button>
+          <button class="ghost small" data-line="${i}" data-action="OUT" ${line.quantity <= 0 ? 'disabled' : ''}>Stock Out</button>` : ''}
+          <button class="ghost small" data-line="${i}" data-action="MORE">Details</button>
+        </div>
+      </div>`).join('') || 'No active stock lines.'}
+    </div></td>`;
+    detail.onclick = event => {
+      const action = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-line]');
+      if (!action) return;
+      const line = lines[Number(action.dataset.line)];
+      if (action.dataset.action === 'MORE') openMore(line);
+      else rowAction(action.dataset.action!,line);
+    };
     row.after(detail); button.textContent = '−';
   } catch (error) { if (token === expandedPartToken) { button.textContent = '＋'; button.setAttribute('aria-expanded','false'); toast((error as Error).message); } }
 });
@@ -315,7 +450,7 @@ async function loadReportOverview() {
     const monthly = data.monthly as {month:string;jobs:number}[];
     const filled = Array.from({length:12}, (_, i) => { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - 11 + i); const key = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`; return {month:key,jobs: monthly.find((m) => m.month===key)?.jobs ?? 0}; });
     const max = Math.max(1, ...filled.map((m) => Number(m.jobs)));
-    $('repairTrendChart').innerHTML = `<div class="bar-chart">${filled.map((m) => `<div class="bar-column" title="${esc(m.month)}: ${num(m.jobs)} jobs"><span>${num(m.jobs)}</span><i style="height:${Math.max(3, Number(m.jobs) / max * 100)}%"></i><small>${monthName(m.month)}</small></div>`).join('')}</div>`;
+    $('repairTrendChart').innerHTML = `<div class="bar-chart">${filled.map((m) => `<div class="bar-column" title="${esc(m.month)}: ${num(m.jobs)} jobs"><span>${num(m.jobs)}</span><i style="height:${Number(m.jobs) / max * 100}%"></i><small>${monthName(m.month)}</small></div>`).join('')}</div>`;
     const models = data.models as {model:string;jobs:number}[], modelMax = Math.max(1,...models.map((m) => Number(m.jobs)));
     $('repairModelChart').innerHTML = models.length ? `<div class="model-bars">${models.map((m) => `<div><span title="${esc(m.model)}">${esc(m.model)}</span><i><b style="width:${Number(m.jobs)/modelMax*100}%"></b></i><strong>${num(m.jobs)}</strong></div>`).join('')}</div>` : '<p class="empty">Repair jobs will appear here as they are recorded.</p>';
     const conditions = (data.returns as any[]).map((r) => `${esc(r.condition)}: <strong>${num(r.quantity)}</strong>`).join(' · ');
@@ -355,17 +490,19 @@ async function loadUsageReport(page: number = usagePage) {
     const trend = data.trend as {month:string;issued:number;returned:number}[];
     const filled = Array.from({length:12},(_,i) => { const d=new Date(); d.setDate(1); d.setMonth(d.getMonth()-11+i); const key=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`; return trend.find((x) => x.month===key) || {month:key,issued:0,returned:0}; });
     const max = Math.max(1,...filled.flatMap((m) => [Number(m.issued),Number(m.returned)]));
-    $('usageTrendChart').innerHTML = `<div class="usage-trend">${filled.map((m) => `<div class="usage-month" title="${esc(m.month)} · issued ${num(m.issued)} · returned ${num(m.returned)}"><span>${num(m.issued-m.returned)}</span><div class="usage-bars"><i class="issued" style="height:${Math.max(3,Number(m.issued)/max*100)}%"></i><i class="returned" style="height:${Math.max(3,Number(m.returned)/max*100)}%"></i></div><small>${monthLabel(m.month)}</small></div>`).join('')}</div>`;
+    $('usageTrendChart').innerHTML = `<div class="usage-trend">${filled.map((m) => `<div class="usage-month" title="${esc(m.month)} · issued ${num(m.issued)} · returned ${num(m.returned)}"><span>${num(m.issued-m.returned)}</span><div class="usage-bars"><i class="issued" style="height:${Number(m.issued)/max*100}%"></i><i class="returned" style="height:${Number(m.returned)/max*100}%"></i></div><small>${monthLabel(m.month)}</small></div>`).join('')}</div>`;
     const top = data.top as any[], topMax = Math.max(1,...top.map((r) => Number(r.net_used)));
     $('usageTopChart').innerHTML = top.length ? `<div class="model-bars">${top.map((r) => `<div><span title="${esc([r.model,r.part_code,r.location].filter(Boolean).join(' · '))}">${esc([r.part_code,r.model].filter(Boolean).join(' · '))}</span><i><b style="width:${Number(r.net_used)/topMax*100}%"></b></i><strong>${num(r.net_used)}</strong></div>`).join('')}</div>` : '<p class="empty">No net usage in this period.</p>';
     $('usageBody').innerHTML = (data.rows as any[]).map((r) => `<tr><td><strong>${esc(r.part_code)}</strong><small class="tx-part-desc">${esc([r.model,r.description].filter(Boolean).join(' · '))}</small></td><td>${esc(r.location || 'No location')}</td><td class="num">${num(r.quantity)}</td><td class="num">${num(r.issued)}</td><td class="num">${num(r.returned)}</td><td class="num ${r.net_used < 0 ? 'neg' : ''}">${num(r.net_used)}</td><td class="num">${Number(r.avg_monthly).toFixed(1)}</td><td class="num">${r.days_cover === null ? '—' : `${Math.round(r.days_cover)} days`}</td></tr>`).join('') || '<tr><td colspan="8" class="empty">No stock movement usage found for these filters.</td></tr>';
     renderPager($('usagePager'),page,data.total,(nextPage) => void loadUsageReport(nextPage),RESTOCK_PAGE_SIZE);
   } catch (error) { toast((error as Error).message); }
 }
+$('orderScope').addEventListener('change', () => void loadRestockOrders());
 async function loadRestockOrders() {
   try {
-    const orders=await api<any[]>('/restock-orders');
-    $('ordersBody').innerHTML=orders.map((o)=>`<tr><td><button type="button" class="link transaction-link" data-order-id="${o.id}">${esc(o.order_no)}</button></td><td>${esc(o.created_at)}</td><td>${esc(o.supplier||'Not set')}</td><td><span class="order-status ${String(o.status).toLowerCase()}">${esc(o.status)}</span></td><td class="num">${num(o.line_count)}</td><td class="num">${num(o.order_units)}</td><td class="num">${num(o.received_units)}</td><td><button type="button" class="small ghost" data-order-id="${o.id}">Details</button></td></tr>`).join('')||'<tr><td colspan="8" class="empty">No purchase orders yet. Select parts in Restock priorities to create a draft.</td></tr>';
+    const pending = $<HTMLSelectElement>('orderScope').value === 'pending';
+    const orders = await api<any[]>(pending ? '/restock-orders?pending=1' : '/restock-orders');
+    $('ordersBody').innerHTML=orders.map((o)=>`<tr><td><button type="button" class="link transaction-link" data-order-id="${o.id}">${esc(o.order_no)}</button></td><td>${esc(o.created_at)}</td><td>${esc(o.supplier||'Not set')}</td><td><span class="order-status ${String(o.status).toLowerCase()}">${esc(o.status)}</span></td><td class="num">${num(o.line_count)}</td><td class="num">${num(o.order_units)}</td><td class="num">${num(o.received_units)}</td><td><button type="button" class="small ghost" data-order-id="${o.id}">Details</button></td></tr>`).join('')||'<tr><td colspan="8" class="empty">No purchase orders match this view.</td></tr>';
   } catch(error){toast((error as Error).message);}
 }
 async function loadBackups() {
@@ -407,6 +544,7 @@ document.querySelector<HTMLButtonElement>('#createOrderBtn')?.addEventListener('
   if(lines.some((line)=>!Number.isInteger(line.order_qty)||line.order_qty<1)){toast('Enter an order quantity greater than zero for every selected part.');return;}
   openDialog('Create purchase order draft',[{name:'supplier',label:'Supplier (optional for a draft)',hint:'You can add the supplier when the order is placed.'}],'Create draft',async(values)=>{
     const result=await post('/restock-orders',{supplier:values.supplier,lines}) as {id:number;orderNo:string};
+    $<HTMLSelectElement>('orderScope').value = 'all';
     selectedRestockLines.clear();toast(`Draft ${result.orderNo} created.`);
     document.querySelector<HTMLButtonElement>('[data-report-view="orders"]')?.click();
   });
@@ -599,18 +737,28 @@ $('repairDateFrom').addEventListener('change', () => void loadRepairReport());
 $('repairDateTo').addEventListener('change', () => void loadRepairReport());
 
 async function loadSummary() {
+  if (!$('tab-dashboard').hidden) void loadDashboard();
   const s = await api<Summary>('/summary');
-  const markup = `<span class="chip"><b>${num(s.lines)}</b> stock entries</span><span class="chip"><b>${num(s.units)}</b> units on hand</span>`;
+  const markup = `<span class="chip"><b>${num(s.lines)}</b> stock entries</span><span class="chip"><b>${num(s.units)}</b> units on hand</span><span class="chip"><b>${num(Math.abs(s.debt_units))}</b> units owed</span>`;
   $('summary').innerHTML = markup;
   $('partsSummary').innerHTML = markup;
 }
 
+function balanceTag(line:StockRow) {
+  const n = line.quantity;
+  const state = n < 0 ? 'owed' : !n ? 'empty-stock' : n <= line.min_stock ? 'limited' : 'ready';
+  const label = n < 0 ? num(-n) + ' owed' : !n ? 'Out of stock' : num(n) + (state === 'limited' ? ' low' : ' on hand');
+  return `<span class="balance-tag ${state}" title="Minimum ${num(line.min_stock)}">${label}</span>`;
+}
+let stockRequest = 0;
 async function loadStock(page: number = stockPage): Promise<void> {
+  const request = ++stockRequest;
   stockPage = page;
   const q = encodeURIComponent($<HTMLInputElement>('search').value.trim());
   const loc = $<HTMLSelectElement>('locFilter').value;
   const status = $<HTMLSelectElement>('statusFilter').value;
   const d = await api<{ rows: StockRow[]; total: number }>(`/stock?search=${q}&locationId=${loc}&status=${status}&limit=${PAGE_SIZE}&offset=${(page - 1) * PAGE_SIZE}`);
+  if (request !== stockRequest) return;
   const pages = Math.max(1, Math.ceil(d.total / PAGE_SIZE));
   if (page > pages) return loadStock(pages); // e.g. the last line on the last page was removed
   stockRows = d.rows;
@@ -625,7 +773,7 @@ async function loadStock(page: number = stockPage): Promise<void> {
       const low = !debt && r.min_stock > 0 && r.quantity <= r.min_stock;
       const btn = (act: string, label: string) => `<button class="small ghost" data-act="${act}" data-i="${i}">${label}</button>`;
       const actions = (canEdit() ? btn('IN', 'Stock In') + (r.quantity > 0 ? btn('OUT', 'Stock Out') : '') : '') + btn('MORE', 'More');
-      const qty = debt ? num(r.quantity) : `${num(r.quantity)}${low ? ` (min ${num(r.min_stock)})` : ''}`;
+      const qty = balanceTag(r);
       return `<tr class="${debt ? 'debt' : low ? 'low' : ''}"><td class="code">${esc(r.part_code)}</td><td>${esc(r.model)}</td><td>${esc(r.description)}</td><td>${esc(r.location ?? 'No location')}</td><td class="num">${qty}</td><td class="actions">${actions}</td></tr>`;
     })
     .join('');
@@ -651,6 +799,19 @@ $('stockBody').addEventListener('click', (e) => {
 let countPage=1;
 let countRows:StockRow[]=[];
 const countDraft=new Map<number,{row:StockRow;counted:number|null;note:string}>();
+function updateCountProgress() {
+  const filled = [...countDraft.values()].filter(entry=>entry.counted!==null);
+  const changed = filled.filter(entry=>entry.row.quantity!==entry.counted);
+  const missing = changed.filter(entry=>!entry.note.trim()).length;
+  $('countStatus').textContent = filled.length ? `${filled.length} counted across all pages · ${changed.length} difference${changed.length===1?'':'s'} · ${missing} missing reason${missing===1?'':'s'}` : 'Enter counted quantities. Leave uncounted lines blank.';
+  $<HTMLButtonElement>('clearCount').disabled = !countDraft.size;
+}
+$('clearCount').onclick = () => {
+  if (!confirm('Clear all unposted count entries on all pages?')) return;
+  countDraft.clear();
+  updateCountProgress();
+  void loadCountLines();
+};
 async function loadCountLines(page:number=countPage) {
   countPage=page;
   const search=encodeURIComponent($<HTMLInputElement>('countSearch').value.trim());
@@ -670,8 +831,9 @@ function updateCountDraft(id:number,field:'counted'|'note',value:string) {
   const row=countRows.find((candidate)=>candidate.id===id);
   if(!row) return;
   const prior=countDraft.get(id)||{row,counted:null,note:''};
-  const next={...prior,row,[field]:field==='counted'?(value===''?null:Number(value)):value};
+  const next={...prior,row:field==='counted'?row:prior.row,[field]:field==='counted'?(value===''?null:Number(value)):value};
   if(next.counted===null&&!next.note.trim()) countDraft.delete(id); else countDraft.set(id,next);
+  updateCountProgress();
   const variance=document.querySelector<HTMLElement>(`[data-count-variance="${id}"]`);
   if(variance) variance.textContent=next.counted===null?'—':String(next.counted-row.quantity);
 }
@@ -687,6 +849,8 @@ $('reviewCountBtn').addEventListener('click',()=>{
   const entries=[...countDraft.values()].filter((entry)=>entry.counted!==null);
   if(!entries.length){toast('Enter at least one counted quantity first.');return;}
   if(entries.length>200){toast('Review and post no more than 200 counted lines at a time.');return;}
+  const invalid=entries.find(e=>!Number.isSafeInteger(e.counted)||e.counted!<0);
+  if(invalid){toast(`Enter a whole number of zero or more for ${invalid.row.part_code}.`);return;}
   const missingReason=entries.find((entry)=>entry.counted!==entry.row.quantity&&!entry.note.trim());
   if(missingReason){toast(`Add a reason for the difference on ${missingReason.row.part_code}.`);return;}
   $('countReview').innerHTML=`<div class="panel-heading"><div><h2>Review counted quantities</h2><p class="hint">${num(entries.length)} lines ready. Differences will be recorded in Transactions.</p></div></div><div class="scroll short"><table><thead><tr><th>Part</th><th>Location</th><th class="num">System</th><th class="num">Counted</th><th class="num">Difference</th><th>Reason</th></tr></thead><tbody>${entries.map((e)=>`<tr><td>${esc([e.row.part_code,e.row.model].filter(Boolean).join(' · '))}</td><td>${esc(e.row.location||'No location')}</td><td class="num">${num(e.row.quantity)}</td><td class="num">${num(e.counted!)}</td><td class="num ${e.counted!<e.row.quantity?'neg':e.counted!>e.row.quantity?'pos':''}">${e.counted!-e.row.quantity>0?'+':''}${num(e.counted!-e.row.quantity)}</td><td>${esc(e.note||'No change')}</td></tr>`).join('')}</tbody></table></div><p class="row count-review-actions"><button type="button" class="ghost" data-count-back>Back to counts</button><button type="button" data-count-post>Confirm and post adjustments</button></p>`;
@@ -696,6 +860,7 @@ $('reviewCountBtn').addEventListener('click',()=>{
     try {
       const result=await post('/counts/batch',{lines:entries.map((e)=>({item_id:e.row.id,expected_quantity:e.row.quantity,counted_quantity:e.counted,note:e.note}))}) as {adjusted:number;lines:{itemId:number;previousQuantity:number;countedQuantity:number;change:number}[]};
       entries.forEach((e)=>countDraft.delete(e.row.id));
+      updateCountProgress();
       $('countReview').innerHTML=`<h2>Count saved</h2><p>${num(result.adjusted)} stock adjustment(s) posted. No-change counts were recorded without an adjustment.</p><div class="scroll short"><table><thead><tr><th>Inventory line</th><th class="num">Previous</th><th class="num">Counted</th><th class="num">Difference</th></tr></thead><tbody>${result.lines.map((line)=>{const entry=entries.find((e)=>e.row.id===line.itemId);return `<tr><td>${esc(entry?lineName(entry.row):'Stock line')}</td><td class="num">${num(line.previousQuantity)}</td><td class="num">${num(line.countedQuantity)}</td><td class="num">${line.change>0?'+':''}${num(line.change)}</td></tr>`;}).join('')}</tbody></table></div><p class="row count-review-actions"><button type="button" id="countDone">Done</button></p>`;
       $('countDone').addEventListener('click',()=>{ $('countReview').hidden=true;$('countControls').hidden=false;$('countWorksheet').hidden=false;void loadCountLines(); });
     } catch(error) { toast((error as Error).message); }
@@ -740,10 +905,12 @@ async function openTransaction(kind: 'IN' | 'OUT', initial?: (StockRow | SearchI
     : `<label>Repair job (optional)<select name="service_job_id" id="txRepairJob"><option value="">No repair job</option>${openJobs.map((job) => `<option value="${job.id}" data-technician="${esc(job.technician)}"${job.id === repairJobId ? ' selected' : ''}>${esc(job.job_no)} · ${esc(job.appliance_model)}${job.serial_no ? ` · ${esc(job.serial_no)}` : ''}</option>`).join('')}</select><small class="field-hint">Link the issued parts to an open repair job.</small></label>
        <label>Stock Out type<select name="stock_type" id="txOutType" required><option value="">Choose type</option><option value="RTV">RTV</option><option value="JO">JO</option><option value="OTHERS">Others</option></select></label><label id="txOtherTypeField" hidden>Specify other type<input name="stock_type_other" maxlength="120"></label>
        <label>Technician name<input name="technician"><small class="field-hint">Selecting a repair job fills in its technician when available.</small></label><label>Batch no.<input name="batch_no"></label><label>Packing list<input name="packing_list"></label>`;
+  // One ID per form, retained when the browser retries a failed request.
+  const requestId = crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint8Array(18)), b=>b.toString(16).padStart(2,'0')).join('');
   const action = kind === 'IN' ? 'Stock In' : 'Stock Out';
   form.innerHTML = `<header class="tx-heading ${kind === 'IN' ? 'tx-heading-in' : 'tx-heading-out'}"><div><span class="tx-kicker">INVENTORY TRANSACTION</span><h3>${action}</h3><p>${kind === 'IN' ? 'Add stock received from a supplier or shipment.' : 'Record parts issued to a technician, job, or location.'}</p></div><span class="tx-kind">${kind}</span></header>
     <section class="tx-section" id="txSelectSection"><div class="tx-section-title"><span>1</span><div><strong>Select parts</strong><small>Search, then add each part and quantity. You can include parts from different locations.</small></div></div>
-      <label class="tx-search">Search the parts list<input id="txSearch" placeholder="Part code, model, description or location; separate codes with commas" autocomplete="off"></label>
+      <label class="tx-search">Search the parts list<input id="txSearch" placeholder="Search part code, model, description or location" autocomplete="off"></label>
       <div id="txMatches" class="tx-matches"></div><div id="txBasket" class="tx-basket"></div><div id="txBasketSummary" class="tx-basket-summary"></div>
     </section>
     <section class="tx-section" id="txDetailsSection"><div class="tx-section-title"><span>2</span><div><strong>Transaction details</strong><small>${kind === 'IN' ? 'Shipment enables Supplier. The Stock In number is generated automatically.' : 'The Stock Out number is generated automatically; no RTV or JO reference number is needed.'}</small></div></div><div class="transaction-fields">${fields}</div></section>
@@ -755,10 +922,18 @@ async function openTransaction(kind: 'IN' | 'OUT', initial?: (StockRow | SearchI
     }
   }
   let draftId: number | null = savedDraft?.id ?? null;
+  const syncMatches = () => {
+    for (const button of Array.from($('txMatches').querySelectorAll<HTMLButtonElement>('[data-match-id]'))) {
+      const added = basket.some(e=>e.item.id===Number(button.dataset.matchId));
+      button.disabled = added || button.classList.contains('unavailable');
+      if (!button.classList.contains('unavailable')) button.textContent = added ? 'Added' : 'Add';
+    }
+  };
   const redraw = () => {
+    syncMatches();
     $('txBasket').innerHTML = basket.length ? `<table><thead><tr><th>Part</th><th class="num">On hand</th><th>Quantity ${kind === 'OUT' ? 'to issue' : 'to receive'}</th><th></th></tr></thead><tbody>${basket.map((entry, i) => `<tr><td><strong>${esc([entry.item.part_code, entry.item.model].filter(Boolean).join(' · '))}</strong><small class="tx-part-desc">${esc(entry.item.description)}</small><span class="location-pill">${esc(entry.item.location ?? 'No location')}</span></td><td class="num">${num(entry.item.quantity)}</td><td><input aria-label="Quantity for ${esc(entry.item.part_code)}" type="number" min="${kind === 'OUT' ? 0 : 1}" step="1" data-qty="${i}" value="${entry.quantity}" required></td><td><button type="button" class="small ghost" data-remove="${i}">Remove</button></td></tr>`).join('')}</tbody></table>` : '<div class="tx-empty"><strong>No parts added yet</strong><span>Search above to add parts to this transaction.</span></div>';
     const totalQuantity = basket.reduce((total, entry) => total + (Number.isFinite(entry.quantity) ? entry.quantity : 0), 0);
-    $('txBasketSummary').innerHTML = basket.length ? `<span>${num(basket.length)} ${basket.length === 1 ? 'part line' : 'part lines'} selected</span><strong>${num(totalQuantity)} total units</strong>` : '';
+    $('txBasketSummary').innerHTML = basket.length ? `<span>${num(basket.length)} ${basket.length === 1 ? 'part line' : 'part lines'} selected</span><strong>${num(totalQuantity)} ${totalQuantity===1?"unit":"units"}</strong>` : '';
   };
   redraw();
   let timer: number | undefined;
@@ -804,31 +979,53 @@ async function openTransaction(kind: 'IN' | 'OUT', initial?: (StockRow | SearchI
   };
   outType?.addEventListener('change', syncOtherType);
   syncOtherType();
-  const renderItemMatches = (rows: SearchItem[], message: string) => {
-    $('txMatches').innerHTML = `<div class="tx-results-scroll"><table class="tx-item-table"><thead><tr><th>Part code</th><th>Model</th><th>Description</th><th>Location</th><th class="num">On hand</th><th></th></tr></thead><tbody>${rows.length ? rows.map((item, i) => { const unavailable = kind === 'OUT' && item.quantity <= 0; return `<tr><td class="code">${esc(item.part_code)}</td><td>${esc(item.model)}</td><td>${esc(item.description)}</td><td>${esc(item.location || 'No location')}</td><td class="num">${num(item.quantity)}</td><td><button type="button" class="small ghost${unavailable ? ' unavailable' : ''}" data-match-index="${i}" aria-label="${unavailable ? `No stock available for ${esc(item.part_code)}` : `Add ${esc(item.part_code)}`}">${unavailable ? 'No stock' : 'Add'}</button></td></tr>`; }).join('') : `<tr><td colspan="6" class="empty">${esc(message)}</td></tr>`}</tbody></table></div>`;
+  const renderItemMatches = (rows: SearchItem[], message: string, offset:number, more:boolean) => {
+    $('txMatches').innerHTML = `<div class="tx-results-scroll"><table class="tx-item-table"><thead><tr><th>Part code</th><th>Model</th><th>Description</th><th>Location</th><th class="num">On hand</th><th></th></tr></thead><tbody>${rows.length ? rows.map((item, i) => { const unavailable = kind === 'OUT' && item.quantity <= 0; return `<tr><td class="code">${esc(item.part_code)}</td><td>${esc(item.model)}</td><td>${esc(item.description)}</td><td>${esc(item.location || 'No location')}</td><td class="num">${num(item.quantity)}</td><td><button type="button" class="small ghost${unavailable ? ' unavailable' : ''}" data-match-index="${i}" data-match-id="${item.id}" aria-label="${unavailable ? `No stock available for ${esc(item.part_code)}` : `Add ${esc(item.part_code)}`}">${unavailable ? 'No stock' : 'Add'}</button></td></tr>`; }).join('') : `<tr><td colspan="6" class="empty">${esc(message)}</td></tr>`}</tbody></table></div>`;
+    if (more || offset) {
+      $('txMatches').insertAdjacentHTML('beforeend',`<div class="match-pages">
+        <span>Results ${offset+1}–${offset+rows.length}</span>
+        <button type="button" class="small ghost" id="txPrev" ${offset?'':'disabled'}>Previous</button>
+        <button type="button" class="small ghost" id="txNext" ${more?'':'disabled'}>Next</button>
+      </div>`);
+      $('txPrev').onclick = () => void loadItemMatches(offset-25);
+      $('txNext').onclick = () => void loadItemMatches(offset+25);
+    }
+    syncMatches();
     $('txMatches').querySelectorAll<HTMLButtonElement>('[data-match-index]').forEach((button) => button.onclick = () => {
       const item = rows[Number(button.dataset.matchIndex)];
       if (kind === 'OUT' && item.quantity <= 0) { toast(`No stock is available for ${item.part_code}; it cannot be added to Stock Out.`); return; }
       if (basket.some((entry) => entry.item.id === item.id)) { $('dlgErr').textContent = 'That exact part and location is already in the list.'; return; }
       $('dlgErr').textContent = '';
-      basket.push({ item, quantity: kind === 'OUT' ? 0 : 1 });
+      basket.push({item,quantity:kind === 'OUT' ? 0 : 1});
       redraw();
+      const amount = $('txBasket').querySelector<HTMLInputElement>(`[data-qty="${basket.length-1}"]`)!;
+      amount.focus();
+      amount.select();
     });
   };
   let searchVersion = 0;
-  const loadItemMatches = async () => {
+  const loadItemMatches = async (offset=0) => {
     clearTimeout(timer);
     const q = search.value.trim();
     const version = ++searchVersion;
     try {
-      const rows = await api<SearchItem[]>(`/item-search?q=${encodeURIComponent(q)}&kind=${kind}`);
-      if (version !== searchVersion) return;
-      renderItemMatches(rows, kind === 'OUT' ? 'No matching parts with stock available.' : 'No inventory items found.');
-    } catch (error) { $('dlgErr').textContent = (error as Error).message; }
+      const rows = await api<SearchItem[]>(`/item-search?q=${encodeURIComponent(q)}&kind=${kind}&offset=${offset}`);
+      if (version !== searchVersion || !search.isConnected || !dlg.open) return;
+      renderItemMatches(rows.slice(0,25),'No matching parts.',offset,rows.length>25);
+    } catch (error) {
+      if (version===searchVersion && search.isConnected) $('dlgErr').textContent = (error as Error).message;
+    }
   };
   search.oninput = () => {
+    ++searchVersion;
     clearTimeout(timer);
-    timer = window.setTimeout(() => { void loadItemMatches(); }, 220);
+    $('txMatches').textContent = 'Searching…';
+    timer = window.setTimeout(() => void loadItemMatches(), 220);
+  };
+  search.onkeydown = event => {
+    if(event.key !== 'Enter') return;
+    event.preventDefault();
+    void loadItemMatches();
   };
   void loadItemMatches();
   $('txBasket').onclick = (event) => {
@@ -840,17 +1037,33 @@ async function openTransaction(kind: 'IN' | 'OUT', initial?: (StockRow | SearchI
     if (input) {
       basket[Number(input.dataset.qty)].quantity = Number(input.value);
       const total = basket.reduce((sum, entry) => sum + (Number.isFinite(entry.quantity) ? entry.quantity : 0), 0);
-      $('txBasketSummary').innerHTML = `<span>${num(basket.length)} ${basket.length === 1 ? 'part line' : 'part lines'} selected</span><strong>${num(total)} total units</strong>`;
+      $('txBasketSummary').innerHTML = `<span>${num(basket.length)} ${basket.length === 1 ? 'part line' : 'part lines'} selected</span><strong>${num(total)} ${total===1?"unit":"units"}</strong>`;
     }
   };
   $('dlgCancel').onclick = () => dlg.close();
+  let busy = false;
+  const setBusy = (active:boolean) => {
+    busy = active;
+    form.querySelectorAll<HTMLButtonElement>('.tx-actions button').forEach(btn=>btn.disabled=active);
+    dlg.dataset.busy = String(active);
+  };
+  const guard = (event:Event) => { if(busy) event.preventDefault(); };
+  dlg.addEventListener('cancel',guard);
+  dlg.addEventListener('close',()=>{
+    dlg.removeEventListener('cancel',guard);
+    clearTimeout(timer);
+    searchVersion++;
+  },{once:true});
   $('txSaveDraft').onclick = async () => {
+    if(busy) return;
+    setBusy(true);
     const fields:Record<string,string>={};
     for(const element of Array.from(form.elements)) if((element instanceof HTMLInputElement||element instanceof HTMLSelectElement)&&element.name&&element.name!=='txSearch') fields[element.name]=element.value;
     try {
       const result=await post('/transaction-drafts',{id:draftId,kind,fields,lines:basket.map(({item,quantity})=>({item_id:item.id,quantity}))}) as {id:number};
       draftId=result.id; dlg.close(); toast('Transaction draft saved. Inventory has not changed.'); void loadTransactionDrafts();
     } catch(error) { $('dlgErr').textContent=(error as Error).message; }
+    finally {setBusy(false);}
   };
   let reviewMode = false;
   $('txEditReview').onclick = () => {
@@ -864,6 +1077,8 @@ async function openTransaction(kind: 'IN' | 'OUT', initial?: (StockRow | SearchI
   };
   form.onsubmit = async (event) => {
     event.preventDefault();
+    if (busy) return;
+    $('dlgErr').textContent = '';
     if (!basket.length) { $('dlgErr').textContent = 'Add at least one item line.'; return; }
     if (!reviewMode) {
       const invalidQuantity = basket.find((entry) => !Number.isInteger(entry.quantity) || entry.quantity <= 0);
@@ -882,33 +1097,39 @@ async function openTransaction(kind: 'IN' | 'OUT', initial?: (StockRow | SearchI
       const lineRows = basket.map(({item,quantity}) => `<tr><td>${esc([item.part_code,item.model].filter(Boolean).join(' · '))}<small>${esc(item.description)} · ${esc(item.location || 'No location')}</small></td><td class="num">${num(item.quantity)}</td><td class="num">${num(quantity)}</td></tr>`).join('');
       const lineTotal = basket.reduce((sum, entry) => sum + entry.quantity, 0);
       const systemFields = `<div><dt>${kind === 'IN' ? 'Stock In number' : 'Stock Out number'}</dt><dd>Generated automatically after saving</dd></div>${purchaseOrder?`<div><dt>Purchase order</dt><dd>${esc(purchaseOrder.orderNo)}</dd></div>`:''}`;
-      $('txReview').innerHTML = `<div class="tx-review-title"><div><span class="tx-kicker">CHECK BEFORE SAVING</span><h3>Review ${action.toLowerCase()}</h3><p>${num(basket.length)} ${basket.length === 1 ? 'part line' : 'part lines'} · ${num(lineTotal)} total units</p></div><span class="tx-review-mark">✓</span></div><div class="tx-basket"><table><thead><tr><th>Part and location</th><th class="num">On hand</th><th class="num">${kind === 'IN' ? 'To receive' : 'To issue'}</th></tr></thead><tbody>${lineRows}</tbody></table></div><dl class="receipt-meta">${systemFields}${fields}</dl><p class="hint">Check the parts, quantities, and transaction details. Select Edit transaction to make changes.</p>`;
+      $('txReview').innerHTML = `<div class="tx-review-title"><div><span class="tx-kicker">CHECK BEFORE SAVING</span><h3>Review ${action.toLowerCase()}</h3><p>${num(basket.length)} ${basket.length === 1 ? 'part line' : 'part lines'} · ${num(lineTotal)} ${lineTotal===1?"unit":"units"}</p></div><span class="tx-review-mark">✓</span></div><div class="tx-basket"><table><thead><tr><th>Part and location</th><th class="num">On hand</th><th class="num">${kind === 'IN' ? 'To receive' : 'To issue'}</th></tr></thead><tbody>${lineRows}</tbody></table></div><dl class="receipt-meta">${systemFields}${fields}</dl><p class="hint">Check the parts, quantities, and transaction details. Select Edit transaction to make changes.</p>`;
       $('txReview').hidden = false;
       $('txSelectSection').hidden = true;
       $('txDetailsSection').hidden = true;
       $('txNoteLabel').hidden = true;
       $('txEditReview').hidden = false;
       form.querySelector<HTMLButtonElement>('.tx-submit')!.textContent = `Confirm & Save ${action}`;
+      dlg.scrollTop=0;
       reviewMode = true;
       return;
     }
     const send = (allow: boolean) => {
       const data: Record<string, string> = {};
       new FormData(form).forEach((value, key) => { if (key !== 'txSearch') data[key] = String(value); });
-      return post('/transactions', { ...data, kind, draft_id:draftId, lines: basket.map(({ item, quantity }) => ({ item_id: item.id, quantity })), allow_debt: allow });
+      return post('/transactions', { ...data, kind, request_id:requestId, draft_id:draftId, lines: basket.map(({ item, quantity }) => ({ item_id: item.id, quantity })), allow_debt: allow });
     };
+    setBusy(true);
+    let result: {transactionId:number;transactionNo:string};
     try {
-      const result = await send(false) as { transactionId:number; transactionNo: string; requisitionNo: string; changes:{previousQuantity:number;newQuantity:number}[] };
-      dlg.close(); toast(kind === 'IN' ? `Saved Stock In No. ${result.transactionNo}.` : `Saved Stock Out No. ${result.transactionNo}.`); await Promise.all([loadSummary(), loadStock(), loadParts()]);
-      if(purchaseOrder) await loadRestockOrders();
-      await showReceipt(`T:${result.transactionId}`);
+      result = await send(false).catch((err:ApiError) => {
+        if (err.debt && confirm(`${err.message}\n\nRecord the shortage as ${DEBT.toLowerCase()}?`)) return send(true);
+        throw err;
+      });
     } catch (error) {
-      const err = error as ApiError;
-      if (err.debt && confirm(`${err.message}\n\nRecord the shortage as ${DEBT.toLowerCase()}?`)) {
-        try { const result = await send(true) as { transactionId:number; transactionNo: string; requisitionNo: string; changes:{previousQuantity:number;newQuantity:number}[] }; dlg.close(); toast(kind === 'IN' ? `Saved Stock In No. ${result.transactionNo}.` : `Saved Stock Out No. ${result.transactionNo}.`); await Promise.all([loadSummary(), loadStock(), loadParts()]); if(purchaseOrder) await loadRestockOrders(); await showReceipt(`T:${result.transactionId}`); }
-        catch (retryError) { $('dlgErr').textContent = (retryError as Error).message; }
-      } else $('dlgErr').textContent = err.message;
+      if (search.isConnected) $('dlgErr').textContent = (error as Error).message;
+      return;
+    } finally {
+      setBusy(false);
     }
+    dlg.close();
+    toast(`Saved ${action} No. ${result.transactionNo}.`);
+    switchTab(document.querySelector<HTMLButtonElement>('#tabs .on')?.dataset.tab || 'dashboard');
+    await showReceipt(`T:${result.transactionId}`);
   };
   dlg.showModal(); search.focus();
 }
@@ -976,6 +1197,7 @@ function rowAction(act: string, r: StockRow) {
       .then((d) => done(d.archived ? 'Removed. Its history is kept.' : 'Removed.'))
       .catch((e) => alert((e as Error).message));
   } else if (act === 'HISTORY') {
+    resetHistory();
     $<HTMLInputElement>('moveSearch').value = r.part_code;
     movePage = 1;
     switchTab('movements');
@@ -1013,6 +1235,7 @@ $('addLocBtn').addEventListener('click', () =>
 async function loadTransactionDrafts():Promise<void> {
   try {
     const drafts=await api<TransactionDraftSummary[]>('/transaction-drafts');
+    $('draftCount').textContent=String(drafts.length);
     $('transactionDraftsBody').innerHTML=drafts.length?drafts.map((draft)=>`<tr><td>${esc(draft.updated_at)}</td><td>${draft.kind==='IN'?'Stock In':'Stock Out'}</td><td class="num">${num(draft.line_count)}</td><td class="row"><button type="button" class="small" data-draft-open="${draft.id}">Open draft</button><button type="button" class="small ghost" data-draft-delete="${draft.id}">Delete</button></td></tr>`).join(''):'<tr><td colspan="4" class="empty">No saved transaction drafts.</td></tr>';
   } catch(error) { $('transactionDraftsBody').innerHTML=`<tr><td colspan="4" class="empty">${esc((error as Error).message)}</td></tr>`; }
 }
@@ -1035,17 +1258,37 @@ $('transactionDraftsBody').addEventListener('click',(event)=>{
   if(remove&&confirm('Delete this saved transaction draft?')) void api(`/transaction-drafts/${Number(remove.dataset.draftDelete)}`,{method:'DELETE'}).then(()=>{toast('Draft deleted.');void loadTransactionDrafts();}).catch((error)=>toast((error as Error).message));
 });
 
+$('historyInBtn').onclick = () => void openTransaction('IN');
+$('historyOutBtn').onclick = () => void openTransaction('OUT');
+for (const [value,label] of Object.entries(TYPE_LABEL)) $<HTMLSelectElement>('moveType').add(new Option(label,value));
+function resetHistory() {
+  for (const id of ['moveDateFrom','moveDateTo','moveSearch','moveType']) $<HTMLInputElement>(id).value = '';
+}
+$('resetMoves').onclick = () => { resetHistory(); void loadMovements(1); };
+$('moveType').onchange = () => void loadMovements(1);
+let movementRequest = 0;
 async function loadMovements(page: number = movePage): Promise<void> {
+  const request = ++movementRequest;
+  const type = $<HTMLSelectElement>('moveType').value;
   movePage = page;
   const q = encodeURIComponent($<HTMLInputElement>('moveSearch').value.trim());
   const from = encodeURIComponent($<HTMLInputElement>('moveDateFrom').value);
   const to = encodeURIComponent($<HTMLInputElement>('moveDateTo').value);
-  const d = await api<{ rows: MoveRow[]; total: number }>(`/transactions?search=${q}&from=${from}&to=${to}&limit=${PAGE_SIZE}&offset=${(page - 1) * PAGE_SIZE}`);
+  let d: { rows: MoveRow[]; total: number };
+  try {
+    d = await api(`/transactions?search=${q}&type=${type}&from=${from}&to=${to}&limit=${PAGE_SIZE}&offset=${(page-1)*PAGE_SIZE}`);
+  } catch (err) {
+    if (request !== movementRequest) return;
+    $('moveBody').innerHTML = `<tr><td colspan="7" class="empty err">${esc((err as Error).message)}</td></tr>`;
+    $('movePager').replaceChildren();
+    return;
+  }
+  if (request !== movementRequest) return;
   const pages = Math.max(1, Math.ceil(d.total / PAGE_SIZE));
   if (page > pages) return loadMovements(pages);
   renderPager($('movePager'), page, d.total, (p) => void loadMovements(p));
   $('moveBody').innerHTML = d.rows.length
-    ? d.rows.map((m) => `<tr><td>${esc(m.created_at)}</td><td><button type="button" class="link transaction-link" data-key="${esc(m.key)}">${esc(m.transaction_no)}</button></td><td>${esc(TYPE_LABEL[m.type] ?? m.type)}</td><td class="num">${num(m.line_count)}</td><td class="num">${num(m.units)}</td><td>${esc([m.repair_job_no && `Repair ${m.repair_job_no}`,m.reference,m.technician].filter(Boolean).join(' · '))}</td><td>${esc(m.user)}</td></tr>`).join('')
+    ? d.rows.map((m) => `<tr><td>${esc(m.created_at)}</td><td><button type="button" class="link transaction-link" data-key="${esc(m.key)}">${esc(m.transaction_no)}</button></td><td><span class="movement-tag ${m.type==='IN'?'received':m.type==='OUT'?'issued':'other'}">${esc(TYPE_LABEL[m.type] ?? m.type)}</span></td><td class="num">${num(m.line_count)}</td><td class="num">${num(m.units)}</td><td>${esc([m.repair_job_no && `Repair ${m.repair_job_no}`,m.reference,m.technician].filter(Boolean).join(' · '))}</td><td>${esc(m.user)}</td></tr>`).join('')
     : `<tr><td colspan="7" class="empty">No transactions found.</td></tr>`;
 }
 $('moveBody').addEventListener('click', (event) => {
@@ -1112,13 +1355,16 @@ function showImportResult(r: ImportResult) {
 async function checkImport(dryRun: boolean) {
   const out = $('impResult');
   const apply = $<HTMLButtonElement>('impApply');
-  if (!importFile) return;
+  if (!importFile || savingImport) return;
+  const file = importFile;
+  savingImport = !dryRun;
   const fd = new FormData();
   fd.append('file', importFile);
   apply.disabled = true;
   out.innerHTML = `<p class="hint">${dryRun ? 'Checking the file' : 'Saving the import'}. A large file can take a little while.</p>`;
   try {
     const r = await api<ImportResult>(`/import?dryRun=${dryRun ? 1 : 0}`, { method: 'POST', body: fd });
+    if (file !== importFile) return;
     showImportResult(r);
     if (r.applied) {
       importFile = null;
@@ -1127,14 +1373,18 @@ async function checkImport(dryRun: boolean) {
       await Promise.all([loadSummary(), loadStock(1), loadParts()]);
     }
   } catch (err) {
+    if (file !== importFile) return;
     out.innerHTML = `<p class="err">${esc((err as Error).message)}</p>`;
     apply.hidden = true;
   } finally {
-    apply.disabled = false;
+    if (!dryRun) savingImport = false;
+    if (!importFile || file === importFile) apply.disabled = false;
   }
 }
 
+let savingImport = false;
 function chooseFile(f: File | null) {
+  if (savingImport && f) { toast('Wait for the current import to finish.'); return; }
   $('impApply').hidden = true;
   $('impResult').innerHTML = '';
   if (f && !/\.xlsx$/i.test(f.name)) {

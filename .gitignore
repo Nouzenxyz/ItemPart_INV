@@ -2,5 +2,7 @@ node_modules
 dist
 data
 public/app.js
+public/dashboard.js
+public/icons.js
 manual_page_renders/
 .runtime/

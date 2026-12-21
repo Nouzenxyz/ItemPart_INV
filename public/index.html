@@ -6,6 +6,7 @@
   <title>Imarflex Inventory</title>
   <link rel="icon" type="image/png" href="/favicon.png">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/workspace.css">
 </head>
 <body>
 
@@ -23,47 +24,90 @@
 <div id="appView" hidden>
   <div id="appShell" class="app-shell">
     <aside id="appSidebar" class="app-sidebar" aria-label="Main navigation">
-      <div class="sidebar-brand"><img src="/imarflex-logo.png" alt="Imarflex"><span>SPARE PARTS<br>INVENTORY</span></div>
+      <div class="sidebar-brand"><img src="/imarflex-logo.png" alt="Imarflex"></div>
       <nav id="tabs" class="side-nav">
-        <span class="nav-label">WORKSPACE</span>
-        <button data-tab="parts" class="on">Parts</button>
-        <button data-tab="movements">Transactions</button>
-        <button data-tab="repairs">Repairs</button>
-        <button data-tab="reports">Reports</button>
-        <button data-tab="excel">Import / Export</button>
-        <span class="nav-label nav-label-manage">INVENTORY</span>
-        <button data-tab="stock">Stock line details</button>
-        <button data-tab="counts" class="edit-only">Physical count</button>
-        <button data-tab="backups" id="tabBackups" hidden>Backup &amp; restore</button>
-        <button data-tab="users" id="tabUsers" hidden>Users</button>
+        <span class="nav-label">Workspace</span>
+        <button data-tab="dashboard" data-icon="dashboard">Dashboard</button>
+        <button data-tab="parts" data-icon="box">Parts</button>
+        <button data-tab="movements" data-icon="arrows">Transactions</button>
+        <button data-tab="repairs" data-icon="tool">Repairs</button>
+        <button data-tab="reports" data-icon="reports">Reports</button>
+        <span class="nav-label">Inventory</span>
+        <button data-tab="stock" data-icon="layers">Stock line details</button>
+        <button data-tab="counts" data-icon="clipboard" class="edit-only">Physical count</button>
+        <button data-tab="excel" data-icon="excel">Import / Export</button>
+        <span class="nav-label admin-only">Administration</span>
+        <button data-tab="backups" data-icon="database" id="tabBackups" hidden>Backup &amp; restore</button>
+        <button data-tab="users" data-icon="people" id="tabUsers" hidden>Users</button>
       </nav>
-      <div class="sidebar-foot">Offline inventory system</div>
+      <div class="sidebar-foot">
+        <span class="avatar" id="avatar"></span>
+        <div><strong id="whoName"></strong><small id="whoRole"></small></div>
+        <button id="logoutBtn" class="plain" data-icon="logout" aria-label="Log out" title="Log out"></button>
+      </div>
     </aside>
     <div class="app-main" id="appMain">
   <header class="top">
     <div class="top-in">
-      <button type="button" id="sidebarToggle" class="sidebar-toggle ghost" aria-label="Open navigation" aria-expanded="false" aria-controls="appSidebar">☰</button>
-      <img class="logo" src="/imarflex-logo.png" alt="Imarflex">
-      <span class="product">Spare Parts Inventory</span>
-      <span class="who"><span id="whoName"></span><button id="logoutBtn" class="link">Log out</button></span>
-      <button type="button" id="helpFab" class="help-fab" aria-label="Open quick help" title="Quick help">?</button>
+      <button type="button" id="sidebarToggle" class="plain" aria-label="Open navigation" aria-expanded="false" aria-controls="appSidebar" data-icon="menu"></button>
+      <strong class="product-name">Spare Parts Inventory</strong>
+      <form id="quickSearch" role="search" data-icon="search">
+        <input type="search" aria-label="Search parts" id="quickTerm" placeholder="Search parts, models, codes…" maxlength="300">
+        <kbd>/</kbd>
+      </form>
+      <button type="button" id="helpFab" class="plain" aria-label="Quick help" title="Quick help" data-icon="help"></button>
     </div>
   </header>
+  <section id="tab-dashboard" class="page" hidden>
+    <div class="dash-heading">
+      <div><h1>Dashboard</h1><div id="dashDate" data-icon="calendar"></div></div>
+      <div class="dash-actions">
+        <button type="button" class="plain" data-icon="refresh" id="refreshDashboard" aria-label="Refresh dashboard" title="Refresh dashboard"></button>
+        <button type="button" class="edit-only ghost" id="dashOut" data-icon="out">Stock Out</button>
+        <button type="button" class="edit-only" id="dashIn" data-icon="in">Stock In</button>
+      </div>
+    </div>
+    <p id="dashboardError" class="err" role="alert" hidden></p>
+    <div id="metrics"></div>
+    <div class="dash-grid">
+      <article class="dash-panel movement-panel">
+        <div class="dash-title"><h2>Stock movement</h2>
+          <select id="chartRange" aria-label="Stock movement period">
+            <option value="7">Last 7 days</option><option value="14" selected>Last 14 days</option><option value="30">Last 30 days</option>
+          </select>
+        </div>
+        <div id="movementChart"></div>
+      </article>
+      <article class="dash-panel health-panel">
+        <div class="dash-title"><h2>Stock status</h2><button class="plain" data-go="stock" title="View all stock lines" aria-label="View all stock lines" data-icon="diagonal"></button></div>
+        <div id="stockStatus"></div>
+      </article>
+    </div>
+    <article class="dash-panel recent-panel">
+      <div class="dash-title"><h2>Recent transactions</h2><button class="plain view-all" data-go="movements">View all <span data-icon="right"></span></button></div>
+      <div class="recent-scroll">
+        <table><thead><tr><th>Transaction</th><th>Type</th><th>Part code</th><th class="num">Units</th><th>Recorded by</th><th>Date &amp; time</th></tr></thead><tbody id="recentRows"></tbody></table>
+      </div>
+    </article>
+  </section>
 
   <section id="tab-stock" class="page" hidden>
     <div class="page-intro"><h1>Stock line details</h1><p>View quantity by location and manage minimum stock, restock settings, or line history.</p></div>
     <div id="summary" class="chips"></div>
     <div class="bar">
-      <input id="search" type="search" placeholder="Search part code, model, description or location; separate codes with commas">
+      <input id="search" type="search" placeholder="Search stock lines" aria-label="Search stock lines" title="Search codes, models, descriptions or locations. Separate codes with commas.">
       <select id="locFilter" aria-label="Location"></select>
       <select id="statusFilter" aria-label="Show">
         <option value="">All lines</option>
         <option value="debt">Parts debt only</option>
         <option value="zero">Zero stock</option>
-        <option value="low">Below minimum</option>
+        <option value="low">At or below minimum</option>
+        <option value="available">Available stock</option>
+        <option value="healthy">In stock above minimum</option>
+        <option value="reorder">Low stock only</option>
       </select>
       <span class="grow"></span>
-      <button id="addItemBtn" class="edit-only">Add item</button>
+      <button id="addItemBtn" class="edit-only" data-icon="plus">Add item</button>
       <button id="addLocBtn" class="admin-only ghost">Add location</button>
     </div>
     <div class="scroll">
@@ -75,16 +119,24 @@
     <div class="pager" id="stockPager"></div>
   </section>
 
-  <section id="tab-parts" class="page parts-page">
-    <div class="page-intro"><h1>Parts</h1><p>Search for a part to see its total stock. Select a part row to view quantities by location.</p></div>
-    <div class="bar"><input id="partsSearch" type="search" placeholder="Search part code, model, description or location; separate codes with commas"><span class="grow"></span><button id="stockInBtn" class="edit-only">Receive stock · Stock In</button><button id="stockOutBtn" class="edit-only ghost">Issue stock · Stock Out</button><button id="partsCountBtn" class="edit-only ghost">Physical count</button><button id="addItemBtnParts" class="edit-only ghost">Add part</button><button id="addLocBtnParts" class="admin-only ghost">Add location</button></div>
+  <section id="tab-parts" class="page parts-page" hidden>
+    <div class="page-intro title-actions"><div><h1>Parts</h1><p>Open a part to view stock and actions at each location.</p></div>
+      <div class="page-actions"><button id="stockOutBtn" class="edit-only ghost" data-icon="out">Stock Out</button><button id="stockInBtn" class="edit-only" data-icon="in">Stock In</button></div></div>
     <div id="partsSummary" class="chips"></div>
-    <div class="scroll parts-scroll"><table class="inventory-table parts-table"><thead><tr><th></th><th>Part code</th><th>Model(s)</th><th>Description(s)</th><th class="num">Total quantity</th></tr></thead><tbody id="partsBody"></tbody></table></div>
+    <div class="bar">
+      <input id="partsSearch" type="search" aria-label="Filter parts" placeholder="Search parts or locations" title="Search codes, models, descriptions or locations. Separate codes with commas.">
+      <select id="partsSort" aria-label="Sort parts"><option value="code">Code A–Z</option><option value="code-desc">Code Z–A</option><option value="available-asc">Lowest stock</option><option value="available-desc">Highest stock</option><option value="debt-desc">Most debt</option></select>
+      <span class="grow"></span>
+      <button id="partsCountBtn" class="edit-only ghost" data-icon="clipboard">Count</button>
+      <button id="addLocBtnParts" class="admin-only ghost">Add location</button>
+      <button id="addItemBtnParts" class="edit-only ghost" data-icon="plus">Add part</button>
+    </div>
+    <div class="scroll parts-scroll"><table class="inventory-table parts-table"><thead><tr><th></th><th>Part code</th><th>Models</th><th>Description</th><th class="num">Available</th><th class="num">Parts debt</th></tr></thead><tbody id="partsBody"></tbody></table></div>
     <div class="pager" id="partsPager"></div>
   </section>
 
   <section id="tab-reports" class="page" hidden>
-    <div class="page-intro"><h1>Reports</h1><p>Use Overview for current activity, Restock priorities to see lines needing attention, and Repair analysis to review service trends.</p></div>
+    <div class="page-intro"><h1>Reports</h1><p>Review usage, plan purchases and track repairs.</p></div>
     <div class="report-tabs" role="tablist" aria-label="Reports"><button class="on" data-report-view="overview">Overview</button><button data-report-view="usage">Part usage</button><button data-report-view="restock">Restock priorities</button><button data-report-view="orders">Purchase orders</button><button data-report-view="setup">Restock setup</button><button data-report-view="repairs">Repair analysis</button></div>
     <section id="report-overview" class="report-view">
       <div id="reportKpis" class="report-kpis"></div>
@@ -112,7 +164,7 @@
       </div>
     </section>
     <section id="report-orders" class="report-view" hidden>
-      <div class="panel"><div class="panel-heading"><div><h2>Purchase orders</h2><p class="hint">Create draft orders from Restock priorities, mark them ordered, then receive stock against the order. Partial deliveries are supported.</p></div><button class="ghost small" id="refreshOrders">Refresh</button></div>
+      <div class="panel"><div class="panel-heading"><div><h2>Purchase orders</h2><p class="hint">Create draft orders from Restock priorities, mark them ordered, then receive stock against the order. Partial deliveries are supported.</p></div><select id="orderScope" aria-label="Purchase order status"><option value="all">All orders</option><option value="pending">Pending orders</option></select><button class="ghost small" id="refreshOrders">Refresh</button></div>
         <div class="scroll"><table><thead><tr><th>Purchase order</th><th>Created</th><th>Supplier</th><th>Status</th><th class="num">Part lines</th><th class="num">Ordered units</th><th class="num">Received units</th><th></th></tr></thead><tbody id="ordersBody"></tbody></table></div>
       </div>
     </section>
@@ -131,26 +183,30 @@
   </section>
 
   <section id="tab-repairs" class="page" hidden>
-    <div class="page-intro"><h1>Repairs</h1><p>Create a job for an appliance repair, then link its parts through Stock Out to keep the repair history together.</p></div>
-    <div class="bar"><input id="repairsSearch" type="search" placeholder="Search job number, appliance model, serial or technician"><select id="repairsStatus" aria-label="Repair status"><option value="">All repair jobs</option><option value="OPEN">Open</option><option value="COMPLETED">Completed</option></select><span class="grow"></span><button id="addRepairBtn" class="edit-only">New repair job</button></div>
+    <div class="page-intro"><h1>Repairs</h1><p>Track service jobs and the parts issued to each technician.</p></div>
+    <div class="bar"><input id="repairsSearch" type="search" placeholder="Search jobs, models, serials or technicians" aria-label="Search repair jobs"><select id="repairsStatus" aria-label="Repair status"><option value="">All repair jobs</option><option value="OPEN">Open</option><option value="COMPLETED">Completed</option></select><span class="grow"></span><button id="addRepairBtn" class="edit-only" data-icon="plus">New repair job</button></div>
     <div id="repairsSummary" class="chips"></div>
     <div class="scroll"><table><thead><tr><th>Job number</th><th>Opened</th><th>Appliance model</th><th>Serial no.</th><th>Technician</th><th>Status</th><th class="num">Part lines</th><th class="num">Issued</th><th>Outcome</th></tr></thead><tbody id="repairsBody"></tbody></table></div>
   </section>
 
   <section id="tab-movements" class="page" hidden>
-    <div class="page-intro"><h1>Transactions</h1><p>Find a Stock In or Stock Out record. Select its transaction number to open the full receipt.</p></div>
-    <div class="panel transaction-drafts-panel edit-only">
-      <div class="panel-heading"><div><h2>Saved Stock In / Stock Out drafts</h2><p class="hint">Drafts are saved to your account and do not change inventory until you confirm the transaction.</p></div><button type="button" class="ghost small" id="refreshTransactionDrafts">Refresh drafts</button></div>
+    <div class="page-intro title-actions"><div><h1>Transactions</h1><p>Select a transaction number to view or print a receipt.</p></div>
+      <div class="page-actions"><button id="historyOutBtn" class="edit-only ghost" data-icon="out">Stock Out</button><button id="historyInBtn" class="edit-only" data-icon="in">Stock In</button></div></div>
+    <details class="panel transaction-drafts-panel edit-only" id="draftDrawer">
+      <summary>Saved drafts <span id="draftCount"></span></summary>
+      <div class="panel-heading"><span class="hint">Drafts stay private to your account until posted.</span><button type="button" class="ghost small" id="refreshTransactionDrafts">Refresh drafts</button></div>
       <div class="scroll"><table><thead><tr><th>Last saved</th><th>Type</th><th class="num">Part lines</th><th></th></tr></thead><tbody id="transactionDraftsBody"></tbody></table></div>
-    </div>
+    </details>
     <div class="bar">
-      <input id="moveSearch" type="search" placeholder="Search transaction number, part, reference or technician">
+      <input id="moveSearch" type="search" aria-label="Find transactions" placeholder="Search transactions" title="Search by number, part, reference or technician">
+      <select id="moveType" aria-label="Transaction type"><option value="">All types</option></select>
       <label class="date-filter">From <input id="moveDateFrom" type="date" aria-label="History from date"></label>
       <label class="date-filter">To <input id="moveDateTo" type="date" aria-label="History to date"></label>
+      <button id="resetMoves" class="ghost">Reset</button>
     </div>
     <div class="scroll">
       <table>
-        <thead><tr><th>Date</th><th>Stock In / Out No.</th><th>Type</th><th class="num">Item lines</th><th class="num">Units</th><th>Details / technician</th><th>Entered by</th></tr></thead>
+        <thead><tr><th>Date</th><th>Transaction</th><th>Type</th><th class="num">Item lines</th><th class="num">Units</th><th>Details / technician</th><th>Entered by</th></tr></thead>
         <tbody id="moveBody"></tbody>
       </table>
     </div>
@@ -160,7 +216,7 @@
   <section id="tab-counts" class="page" hidden>
     <div class="page-intro"><h1>Physical count</h1><p>Enter the quantity you actually counted. Review differences and add a reason before posting adjustments.</p></div>
     <div class="bar" id="countControls"><input id="countSearch" type="search" placeholder="Search model, part code, description"><select id="countLocation" aria-label="Count location"></select><span class="grow"></span><button id="reviewCountBtn" class="edit-only">Review entered counts</button></div>
-    <div class="hint">Blank count fields are skipped. Count quantities must be zero or more. You can count one location at a time.</div>
+    <div id="countProgress" class="bar"><span id="countStatus" role="status">No counts entered</span><span class="grow"></span><button type="button" class="ghost small" id="clearCount" disabled>Clear counts</button></div>
     <div id="countWorksheet"><div class="scroll"><table><thead><tr><th>Part code</th><th>Model</th><th>Description</th><th>Location</th><th class="num">System quantity</th><th>Counted quantity</th><th class="num">Difference</th><th>Reason if different</th></tr></thead><tbody id="countBody"></tbody></table></div>
       <div class="pager" id="countPager"></div></div>
     <section id="countReview" class="panel count-review" hidden></section>
@@ -192,7 +248,7 @@
   </section>
 
   <section id="tab-users" class="page" hidden>
-    <div class="bar"><button id="addUserBtn">Add user</button></div>
+    <div class="page-intro title-actions"><div><h1>Users</h1><p>Manage access, roles and passwords for this inventory.</p></div><button id="addUserBtn" data-icon="plus">Add user</button></div>
     <div class="scroll short">
       <table>
         <thead><tr><th>Username</th><th>Name</th><th>Role</th><th>Status</th><th></th></tr></thead>
@@ -210,7 +266,7 @@
     <header class="help-dialog-head"><div><h1 id="helpTitle">Quick help</h1><p>Guidance for common tasks in the inventory app.</p></div><button type="button" class="ghost help-close" id="helpClose" aria-label="Close help">×</button></header>
     <div class="help-grid">
       <article class="panel"><span class="help-number">1</span><h2>Find a part</h2><ol><li>Open <strong>Parts</strong>.</li><li>Search by model, part code, or description.</li><li>Select a part row to see its quantity at each location.</li></ol><button class="ghost" data-help-tab="parts">Go to Parts</button></article>
-      <article class="panel"><span class="help-number">2</span><h2>Receive or issue stock</h2><ol><li>On Parts, choose <strong>Receive stock</strong> or <strong>Issue stock</strong>.</li><li>Search and add each part and enter its quantity.</li><li>Review the items and details, then confirm to save. The receipt shows previous quantity and new total.</li></ol><button class="ghost" data-help-tab="parts">Go to stock actions</button></article>
+      <article class="panel"><span class="help-number">2</span><h2>Receive or issue stock</h2><ol><li>On Parts, choose <strong>Stock In</strong> or <strong>Stock Out</strong>.</li><li>Search and add each part and enter its quantity.</li><li>Review the items and details, then confirm to save. The receipt shows previous quantity and new total.</li></ol><button class="ghost" data-help-tab="parts">Go to stock actions</button></article>
       <article class="panel"><span class="help-number">3</span><h2>Record a repair</h2><ol><li>Open <strong>Repairs</strong> and choose <strong>New repair job</strong>.</li><li>Enter the appliance model and any serial number or problem details.</li><li>Use <strong>Stock Out for repair</strong> on the job to link parts issued to it.</li></ol><button class="ghost" data-help-tab="repairs">Go to Repairs</button></article>
       <article class="panel"><span class="help-number">4</span><h2>Check transactions and reports</h2><ol><li>Open <strong>Transactions</strong> and search a stock or requisition number.</li><li>Select a transaction number to view or print its receipt.</li><li>Use <strong>Reports</strong> for repair trends and restock priorities.</li></ol><button class="ghost" data-help-tab="reports">Go to Reports</button></article>
       <article class="panel"><span class="help-number">5</span><h2>Import or export a spreadsheet</h2><ol><li>Open <strong>Import / Export</strong>.</li><li>Choose the Excel file and review the check results.</li><li>Save the import only after checking the rows and warnings.</li></ol><button class="ghost" data-help-tab="excel">Go to Import / Export</button></article>

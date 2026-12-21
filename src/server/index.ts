@@ -8,6 +8,7 @@ import path from 'path';
 import { authenticate, createSession, destroySession, requireRole } from './auth';
 import { createManualBackup, listBackups, resolveBackup, startBackups } from './backup';
 import { db } from './db';
+import { dashboard } from './dashboard';
 import * as xl from './excel';
 import { buildPartSearch, lineCount, lineRows, parseStatus, summary } from './queries';
 import { applyMovement, countStock, countStockBatch, DebtWarning, logEdit, setQuantity, StockError, transferStock } from './stock';
@@ -121,12 +122,20 @@ api.post('/locations', requireRole('admin'), (req, res) => {
 
 /* ---------- inventory lines ---------- */
 
+api.get('/dashboard', (_req, res) => res.json(dashboard()));
+
 api.get('/summary', (_req, res) => {
   res.json(summary());
 });
 
 api.get('/parts', (req, res) => {
   const search = str(req.query.search);
+  const order = new Map([
+    ['code-desc','part_code COLLATE NOCASE DESC'],
+    ['available-desc','total_quantity DESC, part_code COLLATE NOCASE'],
+    ['available-asc','total_quantity, part_code COLLATE NOCASE'],
+    ['debt-desc','debt_units DESC, part_code COLLATE NOCASE']
+  ]).get(str(req.query.sort)) ?? 'part_code COLLATE NOCASE';
   const matches = buildPartSearch(search, 'matched', 'matched_location');
   const totals = buildPartSearch(search);
   const requestedLimit = int(req.query.limit);
@@ -137,14 +146,15 @@ api.get('/parts', (req, res) => {
       (SELECT group_concat(model,char(31)) FROM (SELECT DISTINCT NULLIF(TRIM(m.model),'') AS model FROM items m WHERE m.archived=0 AND m.part_code=i.part_code COLLATE NOCASE AND NULLIF(TRIM(m.model),'') IS NOT NULL ORDER BY model)) AS model,
       MIN(i.part_code) AS part_code,
       (SELECT group_concat(description,char(31)) FROM (SELECT DISTINCT NULLIF(TRIM(d.description),'') AS description FROM items d WHERE d.archived=0 AND d.part_code=i.part_code COLLATE NOCASE AND NULLIF(TRIM(d.description),'') IS NOT NULL ORDER BY description)) AS description,
-      SUM(i.quantity) AS total_quantity, SUM(i.min_stock) AS total_min_stock
+      SUM(MAX(i.quantity,0)) AS total_quantity, SUM(MAX(-i.quantity,0)) AS debt_units,
+      SUM(i.min_stock) AS total_min_stock
     FROM items i
     WHERE i.archived=0 AND EXISTS (
       SELECT 1 FROM items matched LEFT JOIN locations matched_location ON matched_location.id=matched.location_id
       WHERE matched.archived=0 AND matched.part_code=i.part_code COLLATE NOCASE
         AND (${matches.clause})
     )
-      GROUP BY i.part_code COLLATE NOCASE ORDER BY part_code COLLATE NOCASE LIMIT @limit OFFSET @offset`).all({ ...matches.params, limit, offset });
+      GROUP BY i.part_code COLLATE NOCASE ORDER BY ${order} LIMIT @limit OFFSET @offset`).all({ ...matches.params, limit, offset });
   const total = (db.prepare(`SELECT COUNT(DISTINCT i.part_code COLLATE NOCASE) AS n
     FROM items i LEFT JOIN locations l ON l.id=i.location_id
       WHERE i.archived=0 AND (${totals.clause})`)
@@ -152,12 +162,20 @@ api.get('/parts', (req, res) => {
   res.json({ rows, total });
 });
 
+api.get('/parts/:id/lines', (req, res) => {
+  res.json(db.prepare(`SELECT i.*, l.name AS location FROM items i
+    LEFT JOIN locations l ON l.id=i.location_id
+    WHERE i.archived=0 AND i.part_code=(SELECT part_code FROM items WHERE id=? AND archived=0)
+    ORDER BY l.name,i.model,i.id`).all(int(req.params.id)));
+});
+
 api.get('/parts/:id/locations', (req, res) => {
   const id = int(req.params.id);
   const exemplar = db.prepare('SELECT part_code FROM items WHERE id=? AND archived=0').get(id) as
     { part_code: string } | undefined;
   if (!exemplar) throw new StockError('That part is no longer available.');
-  res.json(db.prepare(`SELECT i.location_id,l.name AS location,i.model,i.description,SUM(i.quantity) AS quantity,COUNT(*) AS lines
+  res.json(db.prepare(`SELECT i.location_id,l.name AS location,i.model,i.description,SUM(MAX(i.quantity,0)) AS quantity,
+      SUM(MAX(-i.quantity,0)) AS debt_units,COUNT(*) AS lines
     FROM items i LEFT JOIN locations l ON l.id=i.location_id
     WHERE i.archived=0 AND i.part_code=? COLLATE NOCASE
     GROUP BY i.location_id,i.model,i.description ORDER BY l.name,i.model,i.description`).all(exemplar.part_code));
@@ -242,11 +260,12 @@ api.get('/usage-report', (req, res) => {
     rows: normalized.slice(offset,offset+limit), total: normalized.length, limit, offset });
 });
 
-api.get('/restock-orders', (_req, res) => {
+api.get('/restock-orders', (req, res) => {
   res.json(db.prepare(`SELECT o.id,o.order_no,o.supplier,o.status,o.created_at,o.ordered_at,u.username AS created_by,
       COUNT(l.id) AS line_count,COALESCE(SUM(l.order_qty),0) AS order_units,COALESCE(SUM(l.received_qty),0) AS received_units
     FROM restock_orders o LEFT JOIN restock_order_lines l ON l.restock_order_id=o.id LEFT JOIN users u ON u.id=o.created_by
-    GROUP BY o.id ORDER BY o.id DESC LIMIT 500`).all());
+    WHERE ? = 0 OR o.status IN ('ORDERED','PARTIAL')
+    GROUP BY o.id ORDER BY o.id DESC LIMIT 500`).all(req.query.pending === '1' ? 1 : 0));
 });
 api.get('/restock-orders/:id', (req, res) => {
   const id = int(req.params.id);
@@ -343,11 +362,14 @@ api.get('/stock', (req, res) => {
 });
 
 api.get('/item-search', (req, res) => {
-  const matches = buildPartSearch(str(req.query.q));
+  const query = str(req.query.q);
+  const matches = buildPartSearch(query);
+  const basket = req.query.kind === 'OUT' || req.query.kind === 'IN';
   res.json(db.prepare(`SELECT i.id, i.model, i.part_code, i.description, i.quantity, l.name AS location
     FROM items i LEFT JOIN locations l ON l.id=i.location_id
     WHERE i.archived=0 AND (${matches.clause})
-    ORDER BY i.model,i.part_code,l.name LIMIT -1`).all(matches.params));
+    ORDER BY (i.part_code=@exact) DESC, i.part_code, i.model, l.name, i.id
+    LIMIT @limit OFFSET @offset`).all({...matches.params, exact:query, limit:basket ? 26 : -1, offset:Math.max(0,int(req.query.offset)||0)}));
 });
 
 /* ---------- repair / service cases ---------- */
@@ -666,6 +688,22 @@ api.delete('/transaction-drafts/:id', requireRole('admin', 'staff'), (req, res) 
 api.post('/transactions', requireRole('admin', 'staff'), (req, res) => {
   const b = req.body ?? {};
   const kind = str(b.kind);
+  // A retry after an interrupted response must return the original receipt.
+  const requestId = str(b.request_id);
+  const fingerprint = crypto.createHash('sha256').update(JSON.stringify(b)).digest('hex');
+  if (requestId) {
+    if (!/^[a-f0-9-]{36}$/i.test(requestId)) throw new StockError('Invalid transaction ID.');
+    const saved = db.prepare('SELECT id,transaction_no,request_hash FROM stock_transactions WHERE created_by=? AND request_id=?')
+      .get(req.user!.id,requestId) as {id:number;transaction_no:string;request_hash:string}|undefined;
+    if (saved) {
+      if (saved.request_hash !== fingerprint) throw new StockError('This transaction was already saved. Check Transactions before creating another.');
+      res.json({transactionId:saved.id,transactionNo:saved.transaction_no});
+      return;
+    }
+  }
+  if (b.draft_id && !db.prepare('SELECT id FROM stock_transaction_drafts WHERE id=? AND created_by=? AND kind=?').get(int(b.draft_id),req.user!.id,kind)) {
+    throw new StockError('This draft was already posted or deleted. Check Transactions.');
+  }
   if (!['IN', 'OUT'].includes(kind)) throw new StockError('Choose Stock In or Stock Out.');
   if (!Array.isArray(b.lines) || b.lines.length < 1 || b.lines.length > 200) throw new StockError('Add between 1 and 200 item lines.');
   const lines = b.lines.map((line: any) => {
@@ -732,7 +770,7 @@ api.post('/transactions', requireRole('admin', 'staff'), (req, res) => {
     const id = Number(created.lastInsertRowid);
     const transactionNo = `${kind === 'IN' ? 'STIN' : 'STOUT'}-${new Date().getFullYear()}-${String(id).padStart(6, '0')}`;
     const requisitionNo = kind === 'OUT' ? '' : data.requisition_no;
-    db.prepare('UPDATE stock_transactions SET transaction_no=?,requisition_no=? WHERE id=?').run(transactionNo,requisitionNo,id);
+    db.prepare('UPDATE stock_transactions SET transaction_no=?,requisition_no=?,request_id=?,request_hash=? WHERE id=?').run(transactionNo,requisitionNo,requestId||null,requestId ? fingerprint : null,id);
     const balances: number[] = [];
     const changes: {itemId:number;previousQuantity:number;newQuantity:number;change:number}[] = [];
     for (const line of lines) {
@@ -843,6 +881,7 @@ api.get('/movements', (req, res) => {
 });
 
 api.get('/transactions', (req, res) => {
+  const type = str(req.query.type);
   const q = `%${str(req.query.search)}%`, from = str(req.query.from), to = str(req.query.to);
   const validDate = (value: string) => !value || /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
   if (!validDate(from) || !validDate(to) || (from && to && from > to)) throw new StockError('Choose a valid date range.');
@@ -865,14 +904,14 @@ api.get('/transactions', (req, res) => {
            ELSE TRIM(r.stock_type||' '||r.requisition_no||' '||r.packing_list||' '||r.document_ref||' '||r.batch_no) END AS reference
     FROM register r LEFT JOIN users u ON u.id=r.user_id
     WHERE (r.transaction_no LIKE @q OR r.type LIKE @q OR r.stock_type LIKE @q OR r.part_codes LIKE @q OR r.technician LIKE @q OR r.supplier LIKE @q OR r.requisition_no LIKE @q OR r.packing_list LIKE @q OR r.batch_no LIKE @q OR r.document_ref LIKE @q OR r.legacy_reference LIKE @q OR r.repair_job_no LIKE @q)
-      AND (@from='' OR date(r.created_at)>=date(@from)) AND (@to='' OR date(r.created_at)<=date(@to))
-    ORDER BY r.created_at DESC,r.key DESC LIMIT @limit OFFSET @offset`).all({ q, from, to, limit, offset });
+      AND (@type='' OR r.type=@type) AND (@from='' OR date(r.created_at)>=date(@from)) AND (@to='' OR date(r.created_at)<=date(@to))
+    ORDER BY r.created_at DESC,r.key DESC LIMIT @limit OFFSET @offset`).all({ q, from, to, type, limit, offset });
   const total = (db.prepare(`WITH register AS (
       SELECT 'T:'||t.id AS key,t.transaction_no,t.kind AS type,t.created_at,t.stock_type,t.supplier,t.requisition_no,t.technician,COALESCE(GROUP_CONCAT(DISTINCT i.part_code),'') AS part_codes,t.packing_list,t.batch_no,t.document_ref,'' AS legacy_reference,j.job_no AS repair_job_no
       FROM stock_transactions t LEFT JOIN movements m ON m.transaction_id=t.id LEFT JOIN items i ON i.id=m.item_id LEFT JOIN service_jobs j ON j.id=t.service_job_id GROUP BY t.id
       UNION ALL SELECT 'M:'||m.id,'LEGACY-'||m.id,m.type,m.created_at,'','','',m.technician,i.part_code,'',m.destination,'',m.reference,'' FROM movements m JOIN items i ON i.id=m.item_id WHERE m.transaction_id IS NULL
     ) SELECT COUNT(*) AS n FROM register r WHERE (r.transaction_no LIKE @q OR r.type LIKE @q OR r.stock_type LIKE @q OR r.part_codes LIKE @q OR r.technician LIKE @q OR r.supplier LIKE @q OR r.requisition_no LIKE @q OR r.packing_list LIKE @q OR r.batch_no LIKE @q OR r.document_ref LIKE @q OR r.legacy_reference LIKE @q OR r.repair_job_no LIKE @q)
-      AND (@from='' OR date(r.created_at)>=date(@from)) AND (@to='' OR date(r.created_at)<=date(@to))`).get({ q, from, to }) as { n: number }).n;
+      AND (@type='' OR r.type=@type) AND (@from='' OR date(r.created_at)>=date(@from)) AND (@to='' OR date(r.created_at)<=date(@to))`).get({ q, from, to, type }) as { n: number }).n;
   res.json({ rows, total });
 });
 
@@ -1016,10 +1055,11 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: 'Something went wrong on the server. Check the server window for details.' });
 });
 
-app.listen(PORT, '0.0.0.0', () => {
+const host = process.env.INVENTORY_LOCAL_ONLY === '1' ? '127.0.0.1' : '0.0.0.0';
+app.listen(PORT, host, () => {
   console.log(`\nInventory is running. Open it in a browser:`);
   console.log(`  On this computer:  http://localhost:${PORT}`);
-  for (const list of Object.values(os.networkInterfaces())) {
+  if (host === '0.0.0.0') for (const list of Object.values(os.networkInterfaces())) {
     for (const n of list ?? []) {
       if (n.family === 'IPv4' && !n.internal) console.log(`  From other PCs:    http://${n.address}:${PORT}`);
     }

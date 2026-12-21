@@ -217,6 +217,9 @@ ensureColumn('items', 'target_coverage_days', 'INTEGER CHECK (target_coverage_da
 ensureColumn('movements', 'transaction_id', 'INTEGER REFERENCES stock_transactions(id)');
 ensureColumn('stock_transactions', 'service_job_id', 'INTEGER REFERENCES service_jobs(id)');
 ensureColumn('stock_transactions', 'purchase_order_id', 'INTEGER REFERENCES restock_orders(id)');
+ensureColumn('stock_transactions', 'request_id', 'TEXT');
+ensureColumn('stock_transactions', 'request_hash', 'TEXT');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_request ON stock_transactions(created_by,request_id) WHERE request_id IS NOT NULL');
 db.exec('CREATE INDEX IF NOT EXISTS idx_movements_transaction ON movements(transaction_id, id)');
 db.exec('CREATE INDEX IF NOT EXISTS idx_stock_transactions_service_job ON stock_transactions(service_job_id)');
 

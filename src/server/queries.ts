@@ -14,7 +14,7 @@ export interface LineRow {
   target_coverage_days: number | null;
 }
 
-export type StatusFilter = '' | 'debt' | 'zero' | 'low';
+export type StatusFilter = '' | 'debt' | 'zero' | 'low' | 'healthy' | 'available' | 'reorder';
 
 export function buildPartSearch(search: string, itemAlias = 'i', locationAlias = 'l') {
   const terms = search.split(',').map((term) => term.trim()).filter(Boolean).slice(0, 20);
@@ -36,11 +36,14 @@ const fromWhere = (searchClause: string) => `
     AND (@status = ''
          OR (@status = 'debt' AND i.quantity < 0)
          OR (@status = 'zero' AND i.quantity = 0)
-         OR (@status = 'low'  AND i.min_stock > 0 AND i.quantity <= i.min_stock))
+         OR (@status = 'low' AND i.min_stock > 0 AND i.quantity <= i.min_stock)
+         OR (@status = 'healthy' AND i.quantity > i.min_stock)
+         OR (@status = 'available' AND i.quantity > 0)
+         OR (@status = 'reorder' AND i.quantity > 0 AND i.quantity <= i.min_stock))
 `;
 
 export function parseStatus(v: unknown): StatusFilter {
-  return v === 'debt' || v === 'zero' || v === 'low' ? v : '';
+  return v === 'debt' || v === 'zero' || v === 'low' || v === 'available' || v === 'healthy' || v === 'reorder' ? v : '';
 }
 
 /** One row per inventory line, in the same order as the inventory sheet (model, then part code). Pass limit -1 for all rows. */
